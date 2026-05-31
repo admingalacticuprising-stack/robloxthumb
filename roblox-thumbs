@@ -1,0 +1,118 @@
+// ============================================================================
+// Roblox Thumbnails Proxy — Cloudflare Worker
+// ============================================================================
+// WHY THIS EXISTS
+//   Roblox blocks game servers from calling thumbnails.roblox.com directly
+//   ("HttpService is not allowed to access that Roblox resource"), and
+//   GetUserThumbnailAsync only returns an rbxthumb:// URI that Discord can't
+//   display. Public proxies (roproxy, etc.) 403 Roblox's IPs.
+//
+//   This Worker runs on YOUR Cloudflare account, so:
+//     • Your Roblox server CAN reach it (it isn't a roblox.com domain).
+//     • It isn't a shared proxy, so it won't 403 you.
+//     • It forwards to thumbnails.roblox.com and returns the real
+//       tr.rbxcdn.com image URL, which Discord embeds CAN fetch.
+//
+// DEPLOY (free, ~3 minutes)
+//   1. Go to https://dash.cloudflare.com → Workers & Pages → Create → Worker.
+//   2. Name it (e.g. "roblox-thumbs"), click Deploy, then "Edit code".
+//   3. Delete the sample code, paste THIS whole file, click Deploy.
+//   4. Copy your Worker host, e.g.  roblox-thumbs.YOURNAME.workers.dev
+//   5. In Roblox: ServerStorage.WebhookConfig
+//        SSUAvatarProxy = roblox-thumbs.YOURNAME.workers.dev   (host only)
+//        SSUAvatarType  = full        (or "bust" / "headshot")
+//      Publish. Done — full-body avatars will render in the SSU embed.
+//
+// TEST IT
+//   Open in a browser (replace host + a real userId):
+//   https://roblox-thumbs.YOURNAME.workers.dev/v1/users/avatar?userIds=1&size=420x420&format=Png&isCircular=false
+//   You should see JSON with a non-empty "imageUrl" on tr.rbxcdn.com.
+// ============================================================================
+
+const UPSTREAM = "https://thumbnails.roblox.com";
+const ALLOWED_PREFIX = "/v1/users/";   // only proxy user-thumbnail endpoints
+const MAX_PENDING_RETRIES = 2;         // Roblox returns state:"Pending" on cold avatars
+const EDGE_CACHE_SECONDS = 300;        // cache resolved results 5 min
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { headers: corsHeaders() });
+    }
+    if (request.method !== "GET") {
+      return json({ error: "Only GET is supported" }, 405);
+    }
+    // Lock the proxy down to just the thumbnail endpoints so it can't be
+    // abused as an open relay for the rest of Roblox's API.
+    if (!url.pathname.startsWith(ALLOWED_PREFIX)) {
+      return json({ error: "Path not allowed" }, 403);
+    }
+
+    const target = UPSTREAM + url.pathname + url.search;
+
+    let lastBody = "{}";
+    for (let attempt = 0; attempt <= MAX_PENDING_RETRIES; attempt++) {
+      let upstream;
+      try {
+        upstream = await fetch(target, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cf: { cacheTtl: EDGE_CACHE_SECONDS, cacheEverything: true },
+        });
+      } catch (err) {
+        return json({ error: "Upstream fetch failed", detail: String(err) }, 502);
+      }
+
+      const text = await upstream.text();
+      if (!upstream.ok) {
+        // Pass the upstream error straight through (status + body).
+        return new Response(text, {
+          status: upstream.status,
+          headers: { ...corsHeaders(), "Content-Type": "application/json" },
+        });
+      }
+
+      lastBody = text;
+
+      // Roblox returns state:"Pending" for avatars it hasn't rendered yet.
+      // Wait a beat and retry so the caller gets a real imageUrl, not null.
+      let data;
+      try { data = JSON.parse(text); } catch { break; }
+      const stillPending =
+        data && Array.isArray(data.data) && data.data.length > 0 &&
+        data.data.every((d) => d && d.state === "Pending");
+      if (!stillPending) break;
+      await sleep(350);
+    }
+
+    return new Response(lastBody, {
+      status: 200,
+      headers: {
+        ...corsHeaders(),
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${EDGE_CACHE_SECONDS}`,
+      },
+    });
+  },
+};
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+  };
+}
+
+function json(obj, status) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200,
+    headers: { ...corsHeaders(), "Content-Type": "application/json" },
+  });
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
